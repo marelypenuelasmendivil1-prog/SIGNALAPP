@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -24,12 +25,15 @@ class SignalGattClient(
 ) {
 
     companion object {
+        private const val TAG = "SignalGattClient"
+
         private val CLIENT_CONFIGURATION_UUID: UUID =
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 
     private var gatt: BluetoothGatt? = null
     private var messageCharacteristic: BluetoothGattCharacteristic? = null
+    private var servicesDiscoveryStarted = false
 
     @Volatile
     var isReady: Boolean = false
@@ -50,18 +54,33 @@ class SignalGattClient(
 
     @SuppressLint("MissingPermission")
     fun connect(device: BluetoothDevice) {
+        Log.d(TAG, "Iniciando conexión con ${device.address}")
+
         disconnect()
 
         try {
-            gatt = device.connectGatt(
+            val newGatt = device.connectGatt(
                 context,
                 false,
                 callback,
                 BluetoothDevice.TRANSPORT_LE
             )
+
+            if (newGatt == null) {
+                Log.e(TAG, "connectGatt devolvió null")
+                onError("Android no pudo iniciar la conexión BLE.")
+                return
+            }
+
+            gatt = newGatt
+
+            Log.d(TAG, "Solicitud de conexión enviada correctamente")
+
         } catch (_: SecurityException) {
+            Log.e(TAG, "Faltan permisos Bluetooth")
             onError("No se tienen permisos para conectar por Bluetooth.")
         } catch (e: Exception) {
+            Log.e(TAG, "Error iniciando conexión", e)
             onError(e.message ?: "No se pudo iniciar la conexión BLE.")
         }
     }
@@ -74,38 +93,80 @@ class SignalGattClient(
             status: Int,
             newState: Int
         ) {
+            Log.d(
+                TAG,
+                "Cambio de conexión: status=$status, newState=$newState"
+            )
+
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                isReady = false
-                onError("Falló la conexión BLE. Código: $status")
-                closeGatt()
-                onDisconnected()
+                Log.e(
+                    TAG,
+                    "Error GATT: código=$status, estado=$newState"
+                )
+
+                resetConnection()
+                closeGatt(bluetoothGatt)
+
+                onError(
+                    "Falló la conexión BLE. Código: $status. Estado: $newState"
+                )
                 return
             }
 
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    try {
-                        bluetoothGatt.requestMtu(
-                            SignalBleProtocol.REQUESTED_MTU
-                        )
-                    } catch (_: SecurityException) {
-                        bluetoothGatt.discoverServices()
-                    }
+                    Log.d(TAG, "Conexión BLE establecida")
+
+                    mtu = SignalBleProtocol.DEFAULT_MTU
+                    servicesDiscoveryStarted = false
+
+                    discoverServices(bluetoothGatt)
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    isReady = false
-                    messageCharacteristic = null
-                    writeQueue.clear()
-                    isWriting = false
-                    assembly = null
-                    closeGatt()
+                    Log.w(TAG, "Dispositivo desconectado")
+
+                    resetConnection()
+                    closeGatt(bluetoothGatt)
+
                     onDisconnected()
+                }
+
+                else -> {
+                    Log.d(TAG, "Estado BLE no reconocido: $newState")
                 }
             }
         }
 
         @SuppressLint("MissingPermission")
+        private fun discoverServices(bluetoothGatt: BluetoothGatt) {
+            if (servicesDiscoveryStarted) return
+
+            try {
+                servicesDiscoveryStarted = true
+
+                Log.d(TAG, "Buscando servicios BLE...")
+
+                val started = bluetoothGatt.discoverServices()
+
+                if (!started) {
+                    servicesDiscoveryStarted = false
+                    Log.e(TAG, "discoverServices devolvió false")
+                    onError("No se pudo iniciar la búsqueda de servicios BLE.")
+                }
+
+            } catch (_: SecurityException) {
+                servicesDiscoveryStarted = false
+                Log.e(TAG, "Sin permisos para descubrir servicios")
+                onError("No hay permisos para buscar servicios BLE.")
+
+            } catch (e: Exception) {
+                servicesDiscoveryStarted = false
+                Log.e(TAG, "Excepción buscando servicios", e)
+                onError(e.message ?: "Error al buscar servicios BLE.")
+            }
+        }
+
         override fun onMtuChanged(
             bluetoothGatt: BluetoothGatt,
             mtuValue: Int,
@@ -113,11 +174,11 @@ class SignalGattClient(
         ) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 mtu = mtuValue
+                Log.d(TAG, "MTU negociado: $mtuValue")
             } else {
                 mtu = SignalBleProtocol.DEFAULT_MTU
+                Log.w(TAG, "No se pudo negociar MTU: $status")
             }
-
-            bluetoothGatt.discoverServices()
         }
 
         @SuppressLint("MissingPermission")
@@ -125,8 +186,11 @@ class SignalGattClient(
             bluetoothGatt: BluetoothGatt,
             status: Int
         ) {
+            Log.d(TAG, "Servicios descubiertos: status=$status")
+
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                onError("No se pudieron descubrir los servicios BLE.")
+                Log.e(TAG, "Falló el descubrimiento de servicios")
+                onError("No se pudieron descubrir los servicios BLE. Código: $status")
                 disconnect()
                 return
             }
@@ -136,16 +200,20 @@ class SignalGattClient(
             )
 
             if (service == null) {
+                Log.e(TAG, "No se encontró el servicio SIGNAL")
                 onError("El dispositivo no ofrece el servicio SIGNAL.")
                 disconnect()
                 return
             }
+
+            Log.d(TAG, "Servicio SIGNAL encontrado")
 
             val characteristic = service.getCharacteristic(
                 SignalBleProtocol.MESSAGE_UUID
             )
 
             if (characteristic == null) {
+                Log.e(TAG, "No se encontró MESSAGE_UUID")
                 onError("No se encontró el canal de mensajes SIGNAL.")
                 disconnect()
                 return
@@ -158,6 +226,7 @@ class SignalGattClient(
             )
 
             if (descriptor == null) {
+                Log.e(TAG, "No se encontró el descriptor CCCD")
                 onError("No se encontró el descriptor de notificaciones.")
                 disconnect()
                 return
@@ -171,6 +240,7 @@ class SignalGattClient(
                     )
 
                 if (!notificationEnabled) {
+                    Log.e(TAG, "No se pudieron activar las notificaciones")
                     onError("No se pudieron activar las notificaciones.")
                     disconnect()
                     return
@@ -182,11 +252,15 @@ class SignalGattClient(
                 val started = bluetoothGatt.writeDescriptor(descriptor)
 
                 if (!started) {
+                    Log.e(TAG, "No se pudo escribir el descriptor CCCD")
                     onError("No se pudo solicitar la activación de notificaciones.")
                     disconnect()
+                } else {
+                    Log.d(TAG, "Activación de notificaciones solicitada")
                 }
 
             } catch (_: SecurityException) {
+                Log.e(TAG, "Sin permisos para configurar notificaciones")
                 onError("No hay permisos para configurar las notificaciones BLE.")
                 disconnect()
             }
@@ -199,12 +273,18 @@ class SignalGattClient(
         ) {
             if (descriptor.uuid != CLIENT_CONFIGURATION_UUID) return
 
+            Log.d(TAG, "Escritura CCCD: status=$status")
+
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 isReady = true
+                Log.d(TAG, "¡Conexión SIGNAL lista!")
                 onConnected()
             } else {
                 isReady = false
-                onError("No se pudieron activar las notificaciones del dispositivo.")
+                Log.e(TAG, "Falló la activación de notificaciones: $status")
+                onError(
+                    "No se pudieron activar las notificaciones. Código: $status"
+                )
                 disconnect()
             }
         }
@@ -220,6 +300,7 @@ class SignalGattClient(
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 writeQueue.clear()
                 isWriting = false
+                Log.e(TAG, "Error enviando fragmento: $status")
                 onError("No se pudo enviar un fragmento del mensaje.")
                 return
             }
@@ -392,28 +473,40 @@ class SignalGattClient(
         }
     }
 
-    @SuppressLint("MissingPermission")
-    fun disconnect() {
+    private fun resetConnection() {
         isReady = false
+        messageCharacteristic = null
         writeQueue.clear()
         isWriting = false
         assembly = null
-        messageCharacteristic = null
-
-        try {
-            gatt?.disconnect()
-        } catch (_: SecurityException) {
-        }
-
-        closeGatt()
+        servicesDiscoveryStarted = false
     }
 
-    private fun closeGatt() {
+    @SuppressLint("MissingPermission")
+    fun disconnect() {
+        resetConnection()
+
+        val oldGatt = gatt
+        gatt = null
+
         try {
-            gatt?.close()
+            oldGatt?.disconnect()
         } catch (_: SecurityException) {
         }
 
-        gatt = null
+        closeGatt(oldGatt)
+    }
+
+    private fun closeGatt(target: BluetoothGatt?) {
+        if (target == null) return
+
+        try {
+            target.close()
+        } catch (_: SecurityException) {
+        }
+
+        if (gatt === target) {
+            gatt = null
+        }
     }
 }

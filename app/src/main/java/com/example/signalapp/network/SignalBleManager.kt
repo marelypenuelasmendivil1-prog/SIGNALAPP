@@ -119,6 +119,9 @@ class SignalBleManager(
                     updateStatus("Desconectado")
                 },
                 onError = { error ->
+                    clientTransportActive = false
+                    connectedPeerId = null
+                    connectedPeerName = null
                     updateStatus(error)
                 },
                 onMessageReceived = { message ->

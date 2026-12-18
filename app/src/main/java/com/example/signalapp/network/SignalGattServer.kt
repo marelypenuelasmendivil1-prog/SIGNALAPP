@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -26,6 +27,8 @@ class SignalGattServer(
 ) {
 
     companion object {
+        private const val TAG = "SignalGattServer"
+
         private val CLIENT_CONFIGURATION_UUID: UUID =
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
@@ -49,7 +52,8 @@ class SignalGattServer(
     private val connectedDevices = mutableSetOf<BluetoothDevice>()
     private val subscribedDevices = mutableSetOf<BluetoothDevice>()
     private val mtuByDevice = mutableMapOf<BluetoothDevice, Int>()
-    private val notificationQueues = mutableMapOf<BluetoothDevice, ArrayDeque<ByteArray>>()
+    private val notificationQueues =
+        mutableMapOf<BluetoothDevice, ArrayDeque<ByteArray>>()
     private val notifyingDevices = mutableSetOf<BluetoothDevice>()
 
     private val messageCharacteristic = BluetoothGattCharacteristic(
@@ -69,7 +73,11 @@ class SignalGattServer(
     fun start() {
         val adapter = bluetoothManager.adapter
 
-        if (adapter == null || !adapter.isEnabled || server != null) return
+        if (adapter == null || !adapter.isEnabled || server != null) {
+            Log.e(TAG, "No se puede iniciar el servidor Bluetooth")
+            onServiceReady(false)
+            return
+        }
 
         try {
             val service = BluetoothGattService(
@@ -83,6 +91,7 @@ class SignalGattServer(
             server = bluetoothManager.openGattServer(context, callback)
 
             if (server == null) {
+                Log.e(TAG, "openGattServer devolvió null")
                 onServiceReady(false)
                 return
             }
@@ -90,11 +99,16 @@ class SignalGattServer(
             val added = server?.addService(service) ?: false
 
             if (!added) {
+                Log.e(TAG, "No se pudo agregar el servicio SIGNAL")
                 server?.close()
                 server = null
                 onServiceReady(false)
+            } else {
+                Log.d(TAG, "Solicitud para agregar servicio SIGNAL enviada")
             }
-        } catch (_: Exception) {
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error iniciando servidor GATT", e)
             server?.close()
             server = null
             isReady = false
@@ -111,6 +125,9 @@ class SignalGattServer(
             if (service.uuid != SignalBleProtocol.SERVICE_UUID) return
 
             isReady = status == BluetoothGatt.GATT_SUCCESS
+
+            Log.d(TAG, "Servicio agregado: status=$status, ready=$isReady")
+
             onServiceReady(isReady)
 
             if (!isReady) {
@@ -124,13 +141,34 @@ class SignalGattServer(
             status: Int,
             newState: Int
         ) {
+            Log.d(
+                TAG,
+                "Conexión entrante: dispositivo=${device.address}, status=$status, estado=$newState"
+            )
+
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "Error en conexión entrante GATT: $status")
+
+                connectedDevices.remove(device)
+                subscribedDevices.remove(device)
+                assemblies.remove(device)
+                mtuByDevice.remove(device)
+                notificationQueues.remove(device)
+                notifyingDevices.remove(device)
+                return
+            }
+
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    Log.d(TAG, "Cliente conectado al servidor SIGNAL")
+
                     connectedDevices.add(device)
                     mtuByDevice[device] = SignalBleProtocol.DEFAULT_MTU
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    Log.w(TAG, "Cliente desconectado del servidor SIGNAL")
+
                     connectedDevices.remove(device)
                     subscribedDevices.remove(device)
                     assemblies.remove(device)
@@ -138,10 +176,15 @@ class SignalGattServer(
                     notificationQueues.remove(device)
                     notifyingDevices.remove(device)
                 }
+
+                else -> {
+                    Log.d(TAG, "Estado entrante no reconocido: $newState")
+                }
             }
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            Log.d(TAG, "MTU del cliente ${device.address}: $mtu")
             mtuByDevice[device] = mtu
         }
 
@@ -163,23 +206,38 @@ class SignalGattServer(
                 result = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
             } else {
                 when {
-                    value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) -> {
+                    value.contentEquals(
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    ) -> {
                         subscribedDevices.add(device)
                         notifyManager = true
+                        Log.d(TAG, "Cliente suscrito a notificaciones")
                     }
 
-                    value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE) -> {
+                    value.contentEquals(
+                        BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                    ) -> {
                         subscribedDevices.remove(device)
+                        Log.d(TAG, "Cliente canceló notificaciones")
                     }
 
-                    else -> result = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+                    else -> {
+                        result = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+                    }
                 }
             }
 
             if (responseNeeded) {
                 try {
-                    server?.sendResponse(device, requestId, result, offset, null)
-                } catch (_: Exception) {
+                    server?.sendResponse(
+                        device,
+                        requestId,
+                        result,
+                        offset,
+                        null
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error respondiendo descriptor", e)
                 }
             }
 
@@ -206,7 +264,9 @@ class SignalGattServer(
                 ) {
                     result = BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
                 } else {
-                    val buffer = ByteBuffer.wrap(value).order(ByteOrder.BIG_ENDIAN)
+                    val buffer = ByteBuffer.wrap(value)
+                        .order(ByteOrder.BIG_ENDIAN)
+
                     val index = buffer.short.toInt() and 0xFFFF
                     val total = buffer.short.toInt() and 0xFFFF
                     val chunk = ByteArray(buffer.remaining())
@@ -233,14 +293,20 @@ class SignalGattServer(
                             assembly.output.write(chunk)
                             assembly.nextChunk++
 
-                            if (assembly.output.size() > SignalBleProtocol.MAX_MESSAGE_LENGTH) {
+                            if (assembly.output.size() >
+                                SignalBleProtocol.MAX_MESSAGE_LENGTH
+                            ) {
                                 assemblies.remove(device)
                                 result = BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
                             } else if (assembly.nextChunk == assembly.totalChunks) {
                                 val completeData = assembly.output.toByteArray()
                                 assemblies.remove(device)
 
-                                val message = String(completeData, Charsets.UTF_8)
+                                val message = String(
+                                    completeData,
+                                    Charsets.UTF_8
+                                )
+
                                 if (message.isNotBlank()) {
                                     onMessageReceived(message)
                                 }
@@ -248,15 +314,23 @@ class SignalGattServer(
                         }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.e(TAG, "Error recibiendo fragmento", e)
                 assemblies.remove(device)
                 result = BluetoothGatt.GATT_FAILURE
             }
 
             if (responseNeeded) {
                 try {
-                    server?.sendResponse(device, requestId, result, offset, null)
-                } catch (_: Exception) {
+                    server?.sendResponse(
+                        device,
+                        requestId,
+                        result,
+                        offset,
+                        null
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error enviando respuesta de escritura", e)
                 }
             }
         }
@@ -265,6 +339,7 @@ class SignalGattServer(
             notifyingDevices.remove(device)
 
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "Error enviando notificación: $status")
                 notificationQueues[device]?.clear()
                 return
             }
@@ -279,11 +354,16 @@ class SignalGattServer(
 
         val data = message.toByteArray(Charsets.UTF_8)
 
-        if (data.isEmpty() || data.size > SignalBleProtocol.MAX_MESSAGE_LENGTH) {
+        if (data.isEmpty() ||
+            data.size > SignalBleProtocol.MAX_MESSAGE_LENGTH
+        ) {
             return false
         }
 
-        val targets = subscribedDevices.filter { connectedDevices.contains(it) }
+        val targets = subscribedDevices.filter {
+            connectedDevices.contains(it)
+        }
+
         if (targets.isEmpty()) return false
 
         var queued = false
@@ -291,12 +371,17 @@ class SignalGattServer(
         for (device in targets) {
             val mtu = mtuByDevice[device] ?: SignalBleProtocol.DEFAULT_MTU
             val maxChunkSize = mtu - 7
+
             if (maxChunkSize <= 0) continue
 
-            val totalChunks = (data.size + maxChunkSize - 1) / maxChunkSize
+            val totalChunks =
+                (data.size + maxChunkSize - 1) / maxChunkSize
+
             if (totalChunks > SignalBleProtocol.MAX_FRAGMENTS) continue
 
-            val queue = notificationQueues.getOrPut(device) { ArrayDeque() }
+            val queue = notificationQueues.getOrPut(device) {
+                ArrayDeque()
+            }
 
             for (index in 0 until totalChunks) {
                 val start = index * maxChunkSize
@@ -305,7 +390,8 @@ class SignalGattServer(
 
                 val fragment = ByteBuffer.allocate(
                     SignalBleProtocol.HEADER_SIZE + chunk.size
-                ).order(ByteOrder.BIG_ENDIAN)
+                )
+                    .order(ByteOrder.BIG_ENDIAN)
                     .putShort(index.toShort())
                     .putShort(totalChunks.toShort())
                     .put(chunk)
@@ -328,7 +414,9 @@ class SignalGattServer(
         val queue = notificationQueues[device] ?: return
         val fragment = queue.peekFirst() ?: return
 
-        if (device !in subscribedDevices || device !in connectedDevices) {
+        if (device !in subscribedDevices ||
+            device !in connectedDevices
+        ) {
             queue.clear()
             return
         }
@@ -346,9 +434,12 @@ class SignalGattServer(
                 queue.removeFirst()
                 notifyingDevices.add(device)
             } else {
+                Log.e(TAG, "No se pudo iniciar notificación")
                 queue.clear()
             }
-        } catch (_: Exception) {
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error notificando al cliente", e)
             queue.clear()
         }
     }
@@ -357,7 +448,8 @@ class SignalGattServer(
     fun stop() {
         try {
             server?.close()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cerrando servidor", e)
         }
 
         assemblies.clear()
@@ -369,5 +461,7 @@ class SignalGattServer(
 
         server = null
         isReady = false
+
+        Log.d(TAG, "Servidor SIGNAL detenido")
     }
 }
